@@ -3,6 +3,7 @@ import type { Config } from '../config.js';
 import type { DB } from '../db.js';
 import type { PosterClient } from '../poster/client.js';
 import type { SyncService } from '../sync.js';
+import type { WriteService } from '../writes/service.js';
 import { addDays, isDate, localParts, today } from '../util.js';
 
 export interface Ctx {
@@ -12,6 +13,8 @@ export interface Ctx {
   client: PosterClient;
   sync: SyncService;
   cfg: Config;
+  /** Present only when POSTER_WRITE_ENABLED=true. */
+  writes?: WriteService;
 }
 
 /**
@@ -19,7 +22,7 @@ export interface Ctx {
  * live         – reads straight from Poster
  * sync         – triggers synchronisation
  * local        – changes only this server's own tables (events, tag rules)
- * poster_write – changes data in Poster; registered only when POSTER_WRITE_ENABLED=true
+ * poster_write – proposes changes in Poster (executed only after Telegram approval); only when POSTER_WRITE_ENABLED=true
  */
 export type ToolKind = 'read' | 'live' | 'sync' | 'local' | 'poster_write';
 

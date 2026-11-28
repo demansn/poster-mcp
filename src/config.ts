@@ -34,8 +34,15 @@ export interface Config {
   syncWriteoffs: boolean;
   syncClients: boolean;
   syncFinance: boolean;
+  /** Owner opted into writes. They still need the Telegram channel below to be proposed at all. */
   writeEnabled: boolean;
-  writeAllowRemove: boolean;
+  telegramBotToken: string;
+  /** Telegram user id of the only person whose button press executes a write. */
+  telegramOwnerId: string;
+  writeMaxUahPerOp: number;
+  writeMaxUahPerDay: number;
+  writeMaxPending: number;
+  writeOpTtlHours: number;
   webhookSecret: string;
   timezoneOverride: string;
 }
@@ -57,7 +64,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     syncClients: bool(env.SYNC_CLIENTS, true),
     syncFinance: bool(env.SYNC_FINANCE, true),
     writeEnabled: bool(env.POSTER_WRITE_ENABLED, false),
-    writeAllowRemove: bool(env.POSTER_WRITE_ALLOW_REMOVE, false),
+    telegramBotToken: env.TELEGRAM_BOT_TOKEN ?? '',
+    telegramOwnerId: env.TELEGRAM_OWNER_ID ?? '',
+    writeMaxUahPerOp: int(env.WRITE_MAX_UAH_PER_OP, 20_000),
+    writeMaxUahPerDay: int(env.WRITE_MAX_UAH_PER_DAY, 50_000),
+    writeMaxPending: int(env.WRITE_MAX_PENDING, 10),
+    writeOpTtlHours: int(env.WRITE_OP_TTL_HOURS, 24),
     webhookSecret: env.POSTER_APP_SECRET ?? '',
     timezoneOverride: env.TIMEZONE ?? '',
   };

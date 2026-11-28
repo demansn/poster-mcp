@@ -2,7 +2,7 @@
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { loadConfig } from './config.js';
 import { createHttpApp, startScheduler } from './http.js';
-import { createApp, createMcpServer } from './server.js';
+import { type App, createApp, createMcpServer } from './server.js';
 
 const USAGE = `poster-mcp <command>
 
@@ -11,6 +11,14 @@ const USAGE = `poster-mcp <command>
   sync [--full]    one-off sync and exit; --full also back-fills the whole history
   tools            print the tool catalogue
 `;
+
+/** Telegram polling for approval buttons; says loudly why writes cannot work if setup is incomplete. */
+function startWrites(app: App): () => void {
+  const w = app.ctx.writes;
+  if (!w) return () => undefined;
+  if (w.ready) console.error(`[writes] ${w.ready}`);
+  return w.start();
+}
 
 async function main(): Promise<void> {
   const [cmd = 'serve', ...rest] = process.argv.slice(2);
@@ -21,10 +29,11 @@ async function main(): Promise<void> {
       const app = createApp(cfg);
       const web = createHttpApp(app);
       const server = web.listen(cfg.port, cfg.host, () => {
-        console.error(`poster-mcp listening on http://${cfg.host}:${cfg.port}  (MCP: /mcp, REST: /api, writes: ${cfg.writeEnabled ? 'ON' : 'off'})`);
+        console.error(`poster-mcp listening on http://${cfg.host}:${cfg.port}  (MCP: /mcp, REST: /api, writes: ${cfg.writeEnabled ? 'by Telegram approval' : 'off'})`);
       });
       const stop = startScheduler(app);
-      const shutdown = () => { stop(); server.close(() => { app.close(); process.exit(0); }); setTimeout(() => process.exit(0), 3000).unref(); };
+      const stopWrites = startWrites(app);
+      const shutdown = () => { stop(); stopWrites(); server.close(() => { app.close(); process.exit(0); }); setTimeout(() => process.exit(0), 3000).unref(); };
       process.on('SIGINT', shutdown);
       process.on('SIGTERM', shutdown);
       break;
@@ -34,6 +43,7 @@ async function main(): Promise<void> {
       const server = createMcpServer(app);
       await server.connect(new StdioServerTransport());
       startScheduler(app);
+      startWrites(app);
       break;
     }
     case 'sync': {

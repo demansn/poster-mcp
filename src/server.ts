@@ -5,6 +5,8 @@ import { PosterClient } from './poster/client.js';
 import { SyncService } from './sync.js';
 import { type Ctx, type ToolDef, ToolError, callTool } from './tools/core.js';
 import { buildTools } from './tools/index.js';
+import { WriteService } from './writes/service.js';
+import { TelegramBot } from './writes/telegram.js';
 
 export interface App {
   ctx: Ctx;
@@ -12,7 +14,7 @@ export interface App {
   close: () => void;
 }
 
-export function createApp(cfg: Config, overrides: { client?: PosterClient; db?: DB } = {}): App {
+export function createApp(cfg: Config, overrides: { client?: PosterClient; db?: DB; bot?: TelegramBot; now?: () => number } = {}): App {
   const db = overrides.db ?? openDb(cfg.dbPath);
   // An in-memory DB cannot be reopened read-only; tests share the single connection.
   const ro = cfg.dbPath === ':memory:' || overrides.db ? db : openReadonly(cfg.dbPath);
@@ -22,6 +24,10 @@ export function createApp(cfg: Config, overrides: { client?: PosterClient; db?: 
   const sync = new SyncService(db, client, cfg);
   sync.log = (m) => console.error(`[sync] ${m}`);
   const ctx: Ctx = { db, ro, client, sync, cfg };
+  if (cfg.writeEnabled) {
+    const bot = overrides.bot ?? (cfg.telegramBotToken ? new TelegramBot(cfg.telegramBotToken) : null);
+    ctx.writes = new WriteService({ db, client, sync, cfg, bot, now: overrides.now });
+  }
   return { ctx, tools: buildTools(cfg), close: () => { if (ro !== db) ro.close(); db.close(); } };
 }
 
@@ -33,7 +39,7 @@ const INSTRUCTIONS = `Analytics over a Poster POS account (cafe/shop point of sa
 - Dates and hours are in the account timezone; money is in the account currency. Revenue means money actually paid on closed checks.
 - Venue-specific groupings (e.g. serving format, quality level) are tag dimensions: see tag_rules, define with tag_rule_save, then use group_by "tag:<dimension>".
 - Events (tastings, workshops) are kept locally: event_save / event_list, analysed by event_report.
-- poster_read / poster_docs reach the live Poster API. poster_write (if present) changes the real account: always preview, show the user, and execute only after their explicit approval.`;
+- poster_read / poster_docs reach the live Poster API. poster_propose (if present) only PROPOSES a change: the owner approves or rejects it in Telegram, you cannot. Tell the user what you proposed; follow up with poster_op_status.`;
 
 export function toolAnnotations(def: ToolDef<any>) {
   const readOnly = def.kind === 'read' || def.kind === 'live';

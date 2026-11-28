@@ -198,10 +198,27 @@ CREATE TABLE IF NOT EXISTS line_tags (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ix_lt_dim ON line_tags(dimension, value);
 
--- Audit log of every write sent (or dry-run) to Poster.
+-- Legacy audit log of the old one-step poster_write (kept for history, no longer written).
 CREATE TABLE IF NOT EXISTS write_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT DEFAULT (datetime('now')),
   method TEXT, params TEXT, executed INTEGER, ok INTEGER, response TEXT, actor TEXT
+);
+
+-- Writes to Poster proposed by an assistant and approved (or not) by the owner in Telegram.
+-- status: pending | rejected | expired | executing | done | mismatch (done, read-back differs)
+--         | failed (Poster refused, nothing written) | unknown (no answer: check Poster by hand).
+-- Times are UTC 'YYYY-MM-DD HH:MM:SS'. amount_cents = money involved, minor units.
+CREATE TABLE IF NOT EXISTS write_ops (
+  op_id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT, expires_at TEXT,
+  method TEXT, input TEXT, body TEXT, params_hash TEXT, summary TEXT, amount_cents INTEGER,
+  idempotency_key TEXT UNIQUE, proposed_by TEXT, revert_of INTEGER, reverted_by INTEGER,
+  status TEXT, decided_by TEXT, decided_at TEXT, finished_at TEXT,
+  result_id TEXT, response TEXT, verify_note TEXT, tg_message_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS ix_wops_status ON write_ops(status);
+-- Append-only history of every step of every write operation.
+CREATE TABLE IF NOT EXISTS write_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, op_id INTEGER, at TEXT, event TEXT, actor TEXT, detail TEXT
 );
 
 -- VIEWS (currency units, closed checks only) -------------------------------------------------------

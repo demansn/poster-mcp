@@ -38,7 +38,11 @@ export function buildData() {
   return { now, eventDate, txs };
 }
 
-export interface Fake { fetch: FetchLike; calls: Array<{ method: string; verb: string; params: Record<string, string>; body?: any }>; data: ReturnType<typeof buildData> }
+export interface Fake {
+  fetch: FetchLike; calls: Array<{ method: string; verb: string; params: Record<string, string>; body?: any }>; data: ReturnType<typeof buildData>;
+  /** Per-method handlers; tests override them to simulate Poster behaviour. Throwing = Poster error 44. */
+  handlers: Record<string, (q: Record<string, string>, body?: any) => any>;
+}
 
 export function fakePoster(opts: { pageSize?: number; bulkOnlyFirst?: boolean; failTransactions?: boolean } = {}): Fake {
   const data = buildData();
@@ -122,6 +126,11 @@ export function fakePoster(opts: { pageSize?: number; bulkOnlyFirst?: boolean; f
       ? [{ transaction_id: '900', account_id: '1', category_id: '5', category_name: 'Оренда', type: '0', amount: '-3000000',
         date: `${addDays(data.now, -5)} 10:00:00`, comment: 'rent', user_id: '1', delete: '0' }] : [],
     'storage.createSupply': () => 77,
+    'storage.getSupply': (q) => (q.supply_id === '77'
+      ? { supply_id: '77', storage_id: '1', supplier_id: '3', supply_sum: '1600.00', ingredients: [{ ingredient_id: '200', supply_ingredient_num: '0.5' }] }
+      : null),
+    'storage.deleteSupply': () => undefined,
+    'storage.createWriteOff': () => 31,
   };
 
   const fetch: FetchLike = async (url, init) => {
@@ -138,5 +147,5 @@ export function fakePoster(opts: { pageSize?: number; bulkOnlyFirst?: boolean; f
     try { response = h(params, body); } catch { return new Response(JSON.stringify({ error: { code: 44, message: 'Error saving data' } })); }
     return init?.method === 'POST' ? new Response(JSON.stringify({ success: 1, response })) : ok(response);
   };
-  return { fetch, calls, data };
+  return { fetch, calls, data, handlers };
 }

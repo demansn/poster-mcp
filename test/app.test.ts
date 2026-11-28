@@ -10,7 +10,8 @@ import { loadConfig } from '../src/config.js';
 import { gramsOf } from '../src/db.js';
 import { writeoffQty } from '../src/sync.js';
 import { createHttpApp } from '../src/http.js';
-import { PosterClient, flattenForm } from '../src/poster/client.js';
+import { type FetchLike, PosterClient, flattenForm } from '../src/poster/client.js';
+import { TelegramBot } from '../src/writes/telegram.js';
 import { type App, createApp } from '../src/server.js';
 import { ToolError, callTool, resolvePeriod, weekStart } from '../src/tools/core.js';
 import { addDays, localParts, localToMs, moneyAuto, windowsDesc } from '../src/util.js';
@@ -254,38 +255,186 @@ describe('production paths', () => {
 });
 
 describe('writes', () => {
-  it('poster_write is absent unless enabled', () => {
+  const OWNER = 4242;
+  const BOT = '123456:bot-secret-token';
+  function fakeTelegram() {
+    const calls: Array<{ method: string; body: any }> = [];
+    let nextId = 500;
+    const fetch: FetchLike = async (url, init) => {
+      assert.ok(url.includes(`/bot${BOT}/`));
+      const method = url.split('/').pop()!;
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      calls.push({ method, body });
+      const result = method === 'sendMessage' ? { message_id: nextId++ } : method === 'getUpdates' ? [] : true;
+      return new Response(JSON.stringify({ ok: true, result }));
+    };
+    return { calls, bot: new TelegramBot(BOT, { fetch }) };
+  }
+  async function writesApp(env: Record<string, string> = {}, posterFetch?: (f: Fake) => FetchLike) {
+    const fake = fakePoster();
+    const tg = fakeTelegram();
+    const clock = { now: Date.now() };
+    const cfg = loadConfig({
+      DB_PATH: ':memory:', POSTER_TOKEN: TOKEN, STALE_MINUTES: '0', SYNC_START_DATE: addDays(fake.data.now, -60),
+      POSTER_WRITE_ENABLED: 'true', TELEGRAM_BOT_TOKEN: BOT, TELEGRAM_OWNER_ID: String(OWNER), ...env,
+    });
+    const client = new PosterClient({ token: TOKEN, fetch: posterFetch ? posterFetch(fake) : fake.fetch, minIntervalMs: 0, maxRetries: 0 });
+    const app = createApp(cfg, { client, bot: tg.bot, now: () => clock.now });
+    await app.ctx.sync.run('quick');
+    return { app, fake, tg, clock, w: app.ctx.writes! };
+  }
+  const supply = (over: Record<string, unknown> = {}) => ({
+    storage_id: 1, supplier_id: 3, date: '2026-11-28 10:00',
+    items: [{ kind: 'ingredient', id: 100, qty: 0.5, price_per_unit_uah: 3200 }], ...over,
+  });
+  const posts = (fake: Fake) => fake.calls.filter((c) => c.verb === 'POST');
+  const press = (w: any, tg: ReturnType<typeof fakeTelegram>, opId: number, action: 'a' | 'r' = 'a', from = OWNER) => {
+    const card = tg.calls.filter((c) => c.method === 'sendMessage' && c.body.reply_markup).find((c) => c.body.text.startsWith(`Запис у Poster #${opId}\n`))!;
+    const data = card.body.reply_markup.inline_keyboard[0].find((b: any) => b.callback_data.startsWith(`${action}:`)).callback_data;
+    return w.handleUpdate({ update_id: 1, callback_query: { id: 'q', data, from: { id: from } } });
+  };
+
+  it('write tools exist only when enabled, and none of them can approve', async () => {
     const { app } = makeApp();
-    assert.equal(app.tools.some((t) => t.name === 'poster_write'), false);
+    assert.equal(app.tools.some((t) => t.kind === 'poster_write'), false);
+    app.close();
+    const { app: on } = await writesApp();
+    const names = on.tools.map((t) => t.name);
+    for (const n of ['poster_propose', 'poster_op_status', 'poster_revert', 'write_log']) assert.ok(names.includes(n), n);
+    assert.equal(names.some((n) => /approve|confirm|execute|poster_write$/.test(n)), false);
+    on.close();
+  });
+
+  it('refuses to propose without an approval channel', async () => {
+    const { app } = await writesApp({ TELEGRAM_OWNER_ID: '' });
+    await assert.rejects(run(app, 'poster_propose', { method: 'storage.createSupply', input: supply() }), /TELEGRAM_OWNER_ID/);
     app.close();
   });
 
-  it('requires a preview, an unchanged request, an allowed section and no deletes', async () => {
-    const { app, fake } = makeApp({ POSTER_WRITE_ENABLED: 'true' });
-    const body = { supply: { supplier_id: 1, storage_id: 1, date: '2026-11-14 10:00:00' }, ingredient: [{ id: 200, type: 1, num: 2, sum: 1500 }] };
-    const preview = await run(app, 'poster_write', { method: 'storage.createSupply', params: body });
-    assert.equal(preview.executed, false);
-    assert.equal(fake.calls.filter((c) => c.verb === 'POST').length, 0);
+  it('a proposal sends nothing to Poster, only a card to the owner; a repeat is the same operation', async () => {
+    const { app, fake, tg } = await writesApp();
+    const op = await run(app, 'poster_propose', { method: 'storage.createSupply', input: supply() });
+    assert.equal(op.status, 'pending');
+    assert.equal(op.amount_uah, 1600);
+    assert.equal(posts(fake).length, 0);
+    const cards = tg.calls.filter((c) => c.method === 'sendMessage');
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0].body.chat_id, OWNER);
+    assert.match(cards[0].body.text, /Да Хун Пао лист — 0,5 кг × 3 200 ₴ = 1 600 ₴/);
+    assert.match(cards[0].body.text, /Разом: 1 600 ₴/);
+    const again = await run(app, 'poster_propose', { method: 'storage.createSupply', input: supply() });
+    assert.equal(again.op_id, op.op_id);
+    assert.equal(tg.calls.filter((c) => c.method === 'sendMessage').length, 1);
+    app.close();
+  });
 
-    await assert.rejects(run(app, 'poster_write', { method: 'storage.createSupply', params: body, confirm_token: 'nope' }), /unknown or expired/);
-    await assert.rejects(run(app, 'poster_write', { method: 'storage.createSupply', params: { ...body, extra: 1 }, confirm_token: preview.confirm_token }), /differ/);
+  it('validates input, the whitelist and the per-operation limit', async () => {
+    const { app, w } = await writesApp({ WRITE_MAX_UAH_PER_OP: '1000' });
+    await assert.rejects(run(app, 'poster_propose', { method: 'clients.sendSms', input: {} }), /Invalid arguments/);
+    await assert.rejects(run(app, 'poster_propose', { method: 'storage.createSupply', input: { ...supply(), extra: 1 } }), /Unrecognized key/i);
+    await assert.rejects(run(app, 'poster_propose', { method: 'storage.createSupply', input: supply() }), /per-operation limit/);
+    await assert.rejects(w.propose('storage.deleteSupply', { supply_id: 1 }, { proposedBy: 'x' }), /poster_revert/);
+    await assert.rejects(w.propose('access.updateEmployee', {}, { proposedBy: 'x' }), /whitelist/);
+    app.close();
+  });
 
-    const done = await run(app, 'poster_write', { method: 'storage.createSupply', params: body, confirm_token: preview.confirm_token });
-    assert.deepEqual(done.response, { success: 1, response: 77 });
-    const posts = fake.calls.filter((c) => c.verb === 'POST');
-    assert.equal(posts.length, 1);
-    assert.deepEqual(posts[0].body, body);
-    await assert.rejects(run(app, 'poster_write', { method: 'storage.createSupply', params: body, confirm_token: preview.confirm_token }), /unknown or expired/);
+  it('only the owner\'s button executes, exactly once, with the stored body, then reads it back', async () => {
+    const { app, fake, tg, w } = await writesApp();
+    const op = await run(app, 'poster_propose', { method: 'storage.createSupply', input: supply({ comment: 'чай' }) });
+    assert.equal(await press(w, tg, op.op_id, 'a', 999), 'denied');
+    assert.equal(await w.handleUpdate({ update_id: 2, callback_query: { id: 'q', data: `a:${op.op_id}:0000000000000000`, from: { id: OWNER } } }), 'bad-button');
+    assert.equal(posts(fake).length, 0);
 
-    await assert.rejects(run(app, 'poster_write', { method: 'storage.deleteSupply', params: { supply_id: 1 } }), /deletes data/);
-    await assert.rejects(run(app, 'poster_write', { method: 'access.updateEmployee', params: {} }), /limited to sections/);
-    await assert.rejects(run(app, 'poster_write', { method: 'clients.sendSms', params: {} }), /blocked/);
-    await assert.rejects(run(app, 'poster_write', { method: 'menu.getProducts', params: {} }), /read method/);
-    await assert.rejects(run(app, 'poster_read', { method: 'menu.createProduct' }), /only calls get/);
-
+    assert.equal(await press(w, tg, op.op_id), 'done');
+    assert.equal(await press(w, tg, op.op_id), 'already-decided');
+    assert.equal(posts(fake).length, 1);
+    assert.deepEqual(posts(fake)[0].body, {
+      supply: { date: '2026-11-28 10:00:00', supplier_id: 3, storage_id: 1, supply_comment: 'чай' },
+      ingredient: [{ id: 100, type: 4, num: 0.5, sum: 3200 }],
+    });
+    const done = await run(app, 'poster_op_status', { op_id: op.op_id });
+    assert.equal(done.status, 'done');
+    assert.equal(done.poster_id, '77');
+    assert.equal(done.decided_by, `telegram:${OWNER}`);
+    assert.match(done.check, /перечитана/);
+    assert.ok(tg.calls.some((c) => c.method === 'editMessageText' && /виконано/.test(c.body.text) && !c.body.reply_markup));
     const log = await run(app, 'write_log', {});
-    assert.deepEqual(log.entries.map((e: any) => [e.executed, e.ok]), [[true, true], [false, null]]);
+    assert.deepEqual(log.events.map((e: any) => e.event).reverse(), ['proposed', 'denied', 'approved', 'done']);
     await new Promise((r) => setTimeout(r, 50));
+    app.close();
+  });
+
+  it('flags a read-back that differs, e.g. a sum 100 times off', async () => {
+    const { app, fake, tg, w } = await writesApp();
+    fake.handlers['storage.getSupply'] = () => ({ supply_id: '77', storage_id: '1', supplier_id: '3', supply_sum: '160000.00', ingredients: [{}] });
+    const op = await run(app, 'poster_propose', { method: 'storage.createSupply', input: supply() });
+    assert.equal(await press(w, tg, op.op_id), 'mismatch');
+    assert.match((await run(app, 'poster_op_status', { op_id: op.op_id })).check, /100 разів/);
+    await new Promise((r) => setTimeout(r, 50));
+    app.close();
+  });
+
+  it('Poster refusing = failed; no answer = unknown, never retried', async () => {
+    const { app, fake, tg, w } = await writesApp({}, (f) => async (url, init) => {
+      if (init?.method === 'POST' && url.includes('createWriteOff')) throw new Error('socket hang up');
+      return f.fetch(url, init);
+    });
+    fake.handlers['storage.createSupply'] = () => { throw new Error('no'); };
+    const a = await run(app, 'poster_propose', { method: 'storage.createSupply', input: supply() });
+    assert.equal(await press(w, tg, a.op_id), 'failed');
+    const b = await run(app, 'poster_propose', { method: 'storage.createWriteOff', input: { storage_id: 1, items: [{ kind: 'ingredient', id: 200, qty: 0.1 }] } });
+    assert.equal(await press(w, tg, b.op_id), 'unknown');
+    assert.equal(fake.calls.filter((c) => c.method === 'storage.createWriteOff').length, 0, 'the throwing fetch never reached the fake');
+    assert.ok(tg.calls.some((c) => c.method === 'sendMessage' && /невідомо/.test(c.body.text)));
+    app.close();
+  });
+
+  it('rejected and expired operations cannot be executed later', async () => {
+    const { app, fake, tg, w, clock } = await writesApp();
+    const a = await run(app, 'poster_propose', { method: 'storage.createSupply', input: supply() });
+    assert.equal(await press(w, tg, a.op_id, 'r'), 'rejected');
+    assert.equal(await press(w, tg, a.op_id, 'a'), 'already-decided');
+    const b = await run(app, 'poster_propose', { method: 'storage.createSupply', input: supply({ comment: 'b' }) });
+    clock.now += 25 * 3_600_000;
+    assert.equal(await press(w, tg, b.op_id), 'expired');
+    await w.sweep();
+    assert.equal((await run(app, 'poster_op_status', { op_id: b.op_id })).status, 'expired');
+    assert.equal(posts(fake).length, 0);
+    app.close();
+  });
+
+  it('enforces the 24-hour limit at the moment of execution', async () => {
+    const { app, fake, tg, w } = await writesApp({ WRITE_MAX_UAH_PER_DAY: '2000' });
+    const a = await run(app, 'poster_propose', { method: 'storage.createSupply', input: supply() });
+    const b = await run(app, 'poster_propose', { method: 'storage.createSupply', input: supply({ comment: 'b' }) });
+    assert.equal(await press(w, tg, a.op_id), 'done');
+    assert.equal(await press(w, tg, b.op_id), 'limit');
+    assert.equal((await run(app, 'poster_op_status', { op_id: b.op_id })).status, 'pending');
+    assert.equal(posts(fake).length, 1);
+    await new Promise((r) => setTimeout(r, 50));
+    app.close();
+  });
+
+  it('undo is a new proposal that also needs the button', async () => {
+    const { app, fake, tg, w } = await writesApp();
+    const op = await run(app, 'poster_propose', { method: 'storage.createSupply', input: supply() });
+    await assert.rejects(run(app, 'poster_revert', { op_id: op.op_id }), /only executed/);
+    await press(w, tg, op.op_id);
+    const rev = await run(app, 'poster_revert', { op_id: op.op_id });
+    assert.equal(rev.method, 'storage.deleteSupply');
+    assert.equal(rev.revert_of, op.op_id);
+    await assert.rejects(run(app, 'poster_revert', { op_id: op.op_id }), /already has a revert/);
+    assert.equal(posts(fake).length, 1);
+    assert.equal(await press(w, tg, rev.op_id), 'done');
+    assert.deepEqual(posts(fake)[1], { method: 'storage.deleteSupply', verb: 'POST', params: {}, body: { supply_id: 77 } });
+    await new Promise((r) => setTimeout(r, 50));
+    app.close();
+  });
+
+  it('answers /start with the sender id so the owner can configure TELEGRAM_OWNER_ID', async () => {
+    const { app, tg, w } = await writesApp();
+    await w.handleUpdate({ update_id: 3, message: { message_id: 1, chat: { id: 77 }, from: { id: 77 }, text: '/start' } });
+    assert.match(tg.calls.at(-1)!.body.text, /Ваш Telegram id: 77/);
     app.close();
   });
 });
