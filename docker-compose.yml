@@ -1,0 +1,15 @@
+services:
+  poster-mcp:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      DB_PATH: /data/poster.sqlite
+    ports:
+      # Publish on localhost only; put a TLS reverse proxy (Caddy, nginx, Cloudflare Tunnel) in front.
+      - "127.0.0.1:3900:3900"
+    volumes:
+      - poster-data:/data
+volumes:
+  poster-data:
